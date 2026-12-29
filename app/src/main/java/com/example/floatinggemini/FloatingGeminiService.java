@@ -25,6 +25,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -55,9 +56,10 @@ public class FloatingGeminiService extends Service {
     private boolean isWindowOpen = false;
     private boolean hasLoadedOnce = false;
     private boolean isResizingOrDragging = false;
+    private boolean selectionHookInstalled = false;
     private long lastResizeUpdateMs = 0L;
     private int lastScaledWidth = -1;
-    private String lastSelectedText = "";
+    private volatile String cachedSelection = "";
 
     @Override
     public void onCreate() {
@@ -202,6 +204,7 @@ public class FloatingGeminiService extends Service {
         windowManager.addView(bubbleView, bubbleParams);
     }
 
+    @SuppressLint("JavascriptInterface")
     private void createFloatingWindow() {
         FrameLayout container = new FrameLayout(this);
         GradientDrawable cardBg = new GradientDrawable();
@@ -245,6 +248,7 @@ public class FloatingGeminiService extends Service {
             if (webView != null) {
                 hasLoadedOnce = true;
                 lastScaledWidth = -1;
+                selectionHookInstalled = false;
                 webView.reload();
             }
         });
@@ -304,6 +308,8 @@ public class FloatingGeminiService extends Service {
 
         webView = new WebView(this);
         webView.setLongClickable(true);
+        webView.addJavascriptInterface(new SelectionBridge(), "GeminiBridge");
+
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -319,13 +325,6 @@ public class FloatingGeminiService extends Service {
 
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-
-        webView.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                mainHandler.postDelayed(this::cacheCurrentSelection, 120L);
-            }
-            return false;
-        });
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -351,6 +350,7 @@ public class FloatingGeminiService extends Service {
             public void onPageFinished(WebView view, String url) {
                 lastScaledWidth = -1;
                 applyWebViewScaleToWindow(true);
+                installSelectionListenerOnce();
             }
         });
 
@@ -363,7 +363,6 @@ public class FloatingGeminiService extends Service {
         container.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Bottom-right resize handle (auto-clamped to current orientation screen bounds)
         TextView resizeHandle = new TextView(this);
         resizeHandle.setText("◢");
         resizeHandle.setTextColor(Color.parseColor("#90CAF9"));
@@ -428,47 +427,61 @@ public class FloatingGeminiService extends Service {
         windowManager.addView(windowView, windowParams);
     }
 
-    private void cacheCurrentSelection() {
-        if (webView == null || isResizingOrDragging) return;
+    private void installSelectionListenerOnce() {
+        if (webView == null || selectionHookInstalled) return;
+        selectionHookInstalled = true;
         String js = "(function(){"
-                + "var s = window.getSelection ? window.getSelection().toString() : '';"
-                + "return s || '';"
+                + "if(window.__fgSelHook)return;window.__fgSelHook=true;"
+                + "document.addEventListener('selectionchange',function(){"
+                + "  try{"
+                + "    var s=window.getSelection?String(window.getSelection()):'';"
+                + "    if(s&&s.trim().length>0){"
+                + "      window.__fgLastSel=s;"
+                + "      if(window.GeminiBridge&&GeminiBridge.onSelection){GeminiBridge.onSelection(s);}"
+                + "    }"
+                + "  }catch(e){}"
+                + "},true);"
                 + "})();";
-        webView.evaluateJavascript(js, value -> {
-            String text = unescapeJsString(value);
-            if (text != null && !text.trim().isEmpty()) {
-                lastSelectedText = text;
-            }
-        });
+        webView.evaluateJavascript(js, null);
     }
 
     private void copySelectionFromWebView() {
         if (webView == null) return;
         String js = "(function(){"
-                + "var s = window.getSelection ? window.getSelection().toString() : '';"
-                + "if (s) return s;"
-                + "var ae = document.activeElement;"
-                + "if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) {"
-                + "  return ae.value.substring(ae.selectionStart || 0, ae.selectionEnd || 0) || ae.value || '';"
+                + "var s=window.getSelection?String(window.getSelection()):'';"
+                + "if(s&&s.trim().length>0)return s;"
+                + "if(window.__fgLastSel&&window.__fgLastSel.trim().length>0)return window.__fgLastSel;"
+                + "var ae=document.activeElement;"
+                + "if(ae&&(ae.tagName==='TEXTAREA'||ae.tagName==='INPUT')){"
+                + "  return ae.value.substring(ae.selectionStart||0,ae.selectionEnd||0)||ae.value||'';"
                 + "}"
                 + "return '';"
                 + "})();";
         webView.evaluateJavascript(js, value -> {
             String text = unescapeJsString(value);
             if (text == null || text.trim().isEmpty()) {
-                text = lastSelectedText;
+                text = cachedSelection;
             }
             if (text == null || text.trim().isEmpty()) {
                 Toast.makeText(this, "Select text first, then tap Copy", Toast.LENGTH_SHORT).show();
                 return;
             }
-            lastSelectedText = text;
+            cachedSelection = text;
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("Gemini", text));
                 Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show();
             }
         });
+    }
+
+    public class SelectionBridge {
+        @JavascriptInterface
+        public void onSelection(String text) {
+            if (text != null && !text.trim().isEmpty()) {
+                cachedSelection = text;
+            }
+        }
     }
 
     private String unescapeJsString(String raw) {
