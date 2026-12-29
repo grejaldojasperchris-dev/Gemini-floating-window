@@ -29,8 +29,6 @@ public class MainActivity extends AppCompatActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        requestNotificationPermissionIfNeeded();
-
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
@@ -40,14 +38,19 @@ public class MainActivity extends AppCompatActivity {
 
         Button startBtn = new Button(this);
         startBtn.setText("START FLOATING GEMINI");
+        startBtn.setTextColor(Color.BLACK);
         startBtn.setOnClickListener(v -> ensureOverlayAndStart());
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
-        root.addView(startBtn, btnLp);
+        root.addView(startBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52)));
 
         Button stopBtn = new Button(this);
         stopBtn.setText("STOP");
-        stopBtn.setOnClickListener(v -> stopService(new Intent(this, FloatingGeminiService.class)));
+        stopBtn.setTextColor(Color.BLACK);
+        stopBtn.setOnClickListener(v -> {
+            try {
+                stopService(new Intent(this, FloatingGeminiService.class));
+            } catch (Exception ignored) { }
+        });
         LinearLayout.LayoutParams stopLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
         stopLp.topMargin = dp(12);
@@ -55,6 +58,7 @@ public class MainActivity extends AppCompatActivity {
 
         Button installGeminiBtn = new Button(this);
         installGeminiBtn.setText("Install Gemini App");
+        installGeminiBtn.setTextColor(Color.BLACK);
         installGeminiBtn.setOnClickListener(v -> handleInstallGeminiClick());
         LinearLayout.LayoutParams installLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
@@ -62,6 +66,7 @@ public class MainActivity extends AppCompatActivity {
         root.addView(installGeminiBtn, installLp);
 
         setContentView(root);
+        requestNotificationPermissionIfNeeded();
     }
 
     private void handleInstallGeminiClick() {
@@ -112,23 +117,29 @@ public class MainActivity extends AppCompatActivity {
 
     private void startFloatingService() {
         Intent svc = new Intent(this, FloatingGeminiService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ContextCompat.startForegroundService(this, svc);
-        } else {
-            startService(svc);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(this, svc);
+            } else {
+                startService(svc);
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Failed to start service: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
     private void requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(
-                        this,
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                        REQUEST_NOTIF_CODE
-                );
-            }
+            try {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    ActivityCompat.requestPermissions(
+                            this,
+                            new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            REQUEST_NOTIF_CODE
+                    );
+                }
+            } catch (Exception ignored) { }
         }
     }
 
