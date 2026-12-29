@@ -10,6 +10,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
@@ -53,8 +54,10 @@ public class FloatingGeminiService extends Service {
     private ProgressBar progressBar;
     private boolean isWindowOpen = false;
     private boolean hasLoadedOnce = false;
+    private boolean isResizingOrDragging = false;
     private long lastResizeUpdateMs = 0L;
     private int lastScaledWidth = -1;
+    private String lastSelectedText = "";
 
     @Override
     public void onCreate() {
@@ -63,6 +66,12 @@ public class FloatingGeminiService extends Service {
         startAsForegroundSafe();
         createBubble();
         createFloatingWindow();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        mainHandler.post(this::fitOverlaysToCurrentScreen);
     }
 
     @SuppressLint("NewApi")
@@ -104,6 +113,31 @@ public class FloatingGeminiService extends Service {
             dm = getResources().getDisplayMetrics();
         }
         return dm;
+    }
+
+    private void fitOverlaysToCurrentScreen() {
+        DisplayMetrics dm = screenMetrics();
+        int sw = Math.max(dp(240), dm.widthPixels);
+        int sh = Math.max(dp(240), dm.heightPixels);
+
+        if (bubbleView != null && bubbleParams != null) {
+            bubbleParams.x = clamp(bubbleParams.x, 0, Math.max(0, sw - bubbleParams.width));
+            bubbleParams.y = clamp(bubbleParams.y, 0, Math.max(0, sh - bubbleParams.height));
+            try { windowManager.updateViewLayout(bubbleView, bubbleParams); } catch (Exception ignored) { }
+        }
+
+        if (windowView != null && windowParams != null) {
+            int maxW = Math.max(dp(190), sw - dp(12));
+            int maxH = Math.max(dp(220), sh - dp(16));
+            windowParams.width = clamp(windowParams.width, dp(190), maxW);
+            windowParams.height = clamp(windowParams.height, dp(220), maxH);
+            windowParams.x = clamp(windowParams.x, 0, Math.max(0, sw - windowParams.width));
+            windowParams.y = clamp(windowParams.y, 0, Math.max(0, sh - windowParams.height));
+            try { windowManager.updateViewLayout(windowView, windowParams); } catch (Exception ignored) { }
+            if (isWindowOpen) {
+                applyWebViewScaleToWindow(false);
+            }
+        }
     }
 
     private void createBubble() {
@@ -179,7 +213,6 @@ public class FloatingGeminiService extends Service {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
 
-        // Draggable header bar with reliable Copy button for overlays
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -233,6 +266,7 @@ public class FloatingGeminiService extends Service {
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
+                        isResizingOrDragging = true;
                         initX = windowParams.x;
                         initY = windowParams.y;
                         touchX = e.getRawX();
@@ -245,6 +279,10 @@ public class FloatingGeminiService extends Service {
                         windowParams.x = clamp(nx, 0, Math.max(0, dm.widthPixels - windowParams.width));
                         windowParams.y = clamp(ny, 0, Math.max(0, dm.heightPixels - windowParams.height));
                         windowManager.updateViewLayout(windowView, windowParams);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        isResizingOrDragging = false;
                         return true;
                 }
                 return false;
@@ -282,6 +320,13 @@ public class FloatingGeminiService extends Service {
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
+        webView.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                mainHandler.postDelayed(this::cacheCurrentSelection, 120L);
+            }
+            return false;
+        });
+
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
@@ -318,7 +363,7 @@ public class FloatingGeminiService extends Service {
         container.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Bottom-right resize handle (throttled to reduce Redmi 8 lag)
+        // Bottom-right resize handle (auto-clamped to current orientation screen bounds)
         TextView resizeHandle = new TextView(this);
         resizeHandle.setText("◢");
         resizeHandle.setTextColor(Color.parseColor("#90CAF9"));
@@ -336,6 +381,7 @@ public class FloatingGeminiService extends Service {
             public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
+                        isResizingOrDragging = true;
                         initW = windowParams.width;
                         initH = windowParams.height;
                         touchX = e.getRawX();
@@ -343,8 +389,8 @@ public class FloatingGeminiService extends Service {
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         DisplayMetrics dm = screenMetrics();
-                        int maxW = Math.max(dp(200), dm.widthPixels - windowParams.x);
-                        int maxH = Math.max(dp(220), dm.heightPixels - windowParams.y);
+                        int maxW = Math.max(dp(190), dm.widthPixels - windowParams.x - dp(8));
+                        int maxH = Math.max(dp(220), dm.heightPixels - windowParams.y - dp(8));
                         windowParams.width = clamp(initW + Math.round(e.getRawX() - touchX), dp(190), maxW);
                         windowParams.height = clamp(initH + Math.round(e.getRawY() - touchY), dp(220), maxH);
                         long now = System.currentTimeMillis();
@@ -355,8 +401,9 @@ public class FloatingGeminiService extends Service {
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
-                        windowManager.updateViewLayout(windowView, windowParams);
-                        mainHandler.postDelayed(() -> applyWebViewScaleToWindow(false), 80L);
+                        isResizingOrDragging = false;
+                        fitOverlaysToCurrentScreen();
+                        mainHandler.postDelayed(() -> applyWebViewScaleToWindow(false), 120L);
                         return true;
                 }
                 return false;
@@ -381,6 +428,20 @@ public class FloatingGeminiService extends Service {
         windowManager.addView(windowView, windowParams);
     }
 
+    private void cacheCurrentSelection() {
+        if (webView == null || isResizingOrDragging) return;
+        String js = "(function(){"
+                + "var s = window.getSelection ? window.getSelection().toString() : '';"
+                + "return s || '';"
+                + "})();";
+        webView.evaluateJavascript(js, value -> {
+            String text = unescapeJsString(value);
+            if (text != null && !text.trim().isEmpty()) {
+                lastSelectedText = text;
+            }
+        });
+    }
+
     private void copySelectionFromWebView() {
         if (webView == null) return;
         String js = "(function(){"
@@ -395,9 +456,13 @@ public class FloatingGeminiService extends Service {
         webView.evaluateJavascript(js, value -> {
             String text = unescapeJsString(value);
             if (text == null || text.trim().isEmpty()) {
+                text = lastSelectedText;
+            }
+            if (text == null || text.trim().isEmpty()) {
                 Toast.makeText(this, "Select text first, then tap Copy", Toast.LENGTH_SHORT).show();
                 return;
             }
+            lastSelectedText = text;
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("Gemini", text));
@@ -419,7 +484,7 @@ public class FloatingGeminiService extends Service {
     }
 
     private void applyWebViewScaleToWindow(boolean forceJs) {
-        if (webView == null || webHost == null || windowParams == null) return;
+        if (webView == null || webHost == null || windowParams == null || isResizingOrDragging) return;
         int hostW = webHost.getWidth() > 0 ? webHost.getWidth() : windowParams.width;
         int hostH = webHost.getHeight() > 0
                 ? webHost.getHeight()
@@ -455,6 +520,7 @@ public class FloatingGeminiService extends Service {
         if (isWindowOpen) {
             windowView.setVisibility(View.VISIBLE);
             windowParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            fitOverlaysToCurrentScreen();
             if (!hasLoadedOnce && webView != null) {
                 hasLoadedOnce = true;
                 webView.loadUrl(GEMINI_URL);
@@ -465,8 +531,8 @@ public class FloatingGeminiService extends Service {
             windowView.setVisibility(View.GONE);
             windowParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            windowManager.updateViewLayout(windowView, windowParams);
         }
-        windowManager.updateViewLayout(windowView, windowParams);
     }
 
     private int clamp(int val, int min, int max) {
