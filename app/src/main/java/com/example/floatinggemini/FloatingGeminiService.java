@@ -4,13 +4,18 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -18,6 +23,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -27,6 +33,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 public class FloatingGeminiService extends Service {
 
@@ -34,6 +41,7 @@ public class FloatingGeminiService extends Service {
     private static final String CHANNEL_ID = "floating_gemini_channel";
     private static final int NOTIF_ID = 1042;
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private View bubbleView;
     private View windowView;
@@ -45,6 +53,7 @@ public class FloatingGeminiService extends Service {
     private boolean isWindowOpen = false;
     private boolean hasLoadedOnce = false;
     private long lastResizeUpdateMs = 0L;
+    private int lastScaledWidth = -1;
 
     @Override
     public void onCreate() {
@@ -168,7 +177,7 @@ public class FloatingGeminiService extends Service {
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
 
-        // Draggable header bar
+        // Draggable header bar with reliable Copy button for overlays
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -184,14 +193,23 @@ public class FloatingGeminiService extends Service {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
 
+        TextView copyBtn = new TextView(this);
+        copyBtn.setText("Copy");
+        copyBtn.setTextColor(Color.parseColor("#90CAF9"));
+        copyBtn.setTextSize(13f);
+        copyBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
+        copyBtn.setOnClickListener(v -> copySelectionFromWebView());
+        header.addView(copyBtn);
+
         TextView reloadBtn = new TextView(this);
         reloadBtn.setText("↻");
         reloadBtn.setTextColor(Color.WHITE);
         reloadBtn.setTextSize(16f);
-        reloadBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
+        reloadBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
         reloadBtn.setOnClickListener(v -> {
             if (webView != null) {
                 hasLoadedOnce = true;
+                lastScaledWidth = -1;
                 webView.reload();
             }
         });
@@ -201,7 +219,7 @@ public class FloatingGeminiService extends Service {
         closeBtn.setText("✕");
         closeBtn.setTextColor(Color.parseColor("#EF5350"));
         closeBtn.setTextSize(16f);
-        closeBtn.setPadding(dp(10), dp(2), dp(8), dp(2));
+        closeBtn.setPadding(dp(8), dp(2), dp(6), dp(2));
         closeBtn.setOnClickListener(v -> toggleWindow());
         header.addView(closeBtn);
 
@@ -240,13 +258,13 @@ public class FloatingGeminiService extends Service {
         content.addView(progressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
 
-        // Host for scaling WebView visually so the composer & textbox actually shrink
         webHost = new FrameLayout(this);
         webHost.setClipChildren(true);
         webHost.setClipToPadding(true);
 
         webView = new WebView(this);
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        webView.setLongClickable(true);
+        webView.setTextIsSelectable(true);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
@@ -255,9 +273,9 @@ public class FloatingGeminiService extends Service {
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setUseWideViewPort(true);
         ws.setLoadWithOverviewMode(true);
-        ws.setSupportZoom(true);
+        ws.setSupportZoom(false);
         ws.setBuiltInZoomControls(false);
-        ws.setSupportMultipleWindows(true);
+        ws.setSupportMultipleWindows(false);
         ws.setUserAgentString(ws.getUserAgentString().replace("; wv", ""));
 
         CookieManager.getInstance().setAcceptCookie(true);
@@ -275,12 +293,18 @@ public class FloatingGeminiService extends Service {
                     progressBar.setVisibility(View.GONE);
                 }
             }
+
+            @Override
+            public void onPermissionRequest(PermissionRequest request) {
+                request.grant(request.getResources());
+            }
         });
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                applyWebViewScaleToWindow();
+                lastScaledWidth = -1;
+                applyWebViewScaleToWindow(true);
             }
         });
 
@@ -293,7 +317,7 @@ public class FloatingGeminiService extends Service {
         container.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Bottom-right resize handle
+        // Bottom-right resize handle (throttled to reduce Redmi 8 lag)
         TextView resizeHandle = new TextView(this);
         resizeHandle.setText("◢");
         resizeHandle.setTextColor(Color.parseColor("#90CAF9"));
@@ -320,21 +344,18 @@ public class FloatingGeminiService extends Service {
                         DisplayMetrics dm = screenMetrics();
                         int maxW = Math.max(dp(200), dm.widthPixels - windowParams.x);
                         int maxH = Math.max(dp(220), dm.heightPixels - windowParams.y);
-                        int newW = clamp(initW + Math.round(e.getRawX() - touchX), dp(190), maxW);
-                        int newH = clamp(initH + Math.round(e.getRawY() - touchY), dp(220), maxH);
-                        windowParams.width = newW;
-                        windowParams.height = newH;
+                        windowParams.width = clamp(initW + Math.round(e.getRawX() - touchX), dp(190), maxW);
+                        windowParams.height = clamp(initH + Math.round(e.getRawY() - touchY), dp(220), maxH);
                         long now = System.currentTimeMillis();
-                        if (now - lastResizeUpdateMs >= 32L) {
+                        if (now - lastResizeUpdateMs >= 66L) {
                             lastResizeUpdateMs = now;
                             windowManager.updateViewLayout(windowView, windowParams);
-                            applyWebViewScaleToWindow();
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
                         windowManager.updateViewLayout(windowView, windowParams);
-                        applyWebViewScaleToWindow();
+                        mainHandler.postDelayed(() -> applyWebViewScaleToWindow(false), 80L);
                         return true;
                 }
                 return false;
@@ -359,37 +380,71 @@ public class FloatingGeminiService extends Service {
         windowManager.addView(windowView, windowParams);
     }
 
-    private void applyWebViewScaleToWindow() {
+    private void copySelectionFromWebView() {
+        if (webView == null) return;
+        String js = "(function(){"
+                + "var s = window.getSelection ? window.getSelection().toString() : '';"
+                + "if (s) return s;"
+                + "var ae = document.activeElement;"
+                + "if (ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT')) {"
+                + "  return ae.value.substring(ae.selectionStart || 0, ae.selectionEnd || 0) || ae.value || '';"
+                + "}"
+                + "return '';"
+                + "})();";
+        webView.evaluateJavascript(js, value -> {
+            String text = unescapeJsString(value);
+            if (text == null || text.trim().isEmpty()) {
+                Toast.makeText(this, "Select text first, then tap Copy", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Gemini", text));
+                Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
+    private String unescapeJsString(String raw) {
+        if (raw == null || raw.equals("null")) return null;
+        if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+            raw = raw.substring(1, raw.length() - 1);
+        }
+        return raw.replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\");
+    }
+
+    private void applyWebViewScaleToWindow(boolean forceJs) {
         if (webView == null || webHost == null || windowParams == null) return;
         int hostW = webHost.getWidth() > 0 ? webHost.getWidth() : windowParams.width;
         int hostH = webHost.getHeight() > 0
                 ? webHost.getHeight()
                 : Math.max(dp(140), windowParams.height - dp(48));
 
-        // Design reference width ~360dp so small windows scale the whole composer down cleanly
         float targetRefPx = dp(360);
-        float scale = Math.max(0.50f, Math.min(1.0f, hostW / targetRefPx));
+        float scale = Math.max(0.55f, Math.min(1.0f, hostW / targetRefPx));
 
         webView.setPivotX(0f);
         webView.setPivotY(0f);
         webView.setScaleX(scale);
         webView.setScaleY(scale);
 
-        ViewGroup.LayoutParams lp = webView.getLayoutParams();
         int virtualW = Math.round(hostW / scale);
         int virtualH = Math.round(hostH / scale);
+        ViewGroup.LayoutParams lp = webView.getLayoutParams();
         if (lp == null || lp.width != virtualW || lp.height != virtualH) {
             webView.setLayoutParams(new FrameLayout.LayoutParams(virtualW, virtualH));
         }
 
+        if (!forceJs && Math.abs(hostW - lastScaledWidth) < dp(12)) return;
+        lastScaledWidth = hostW;
+
         String js = "(function(){"
                 + "var s=document.documentElement;"
                 + "if(s){s.style.setProperty('min-width','0','important');s.style.setProperty('overflow-x','hidden','important');}"
-                + "var els=document.querySelectorAll('form,textarea,[contenteditable=\"true\"]');"
-                + "for(var i=0;i<els.length;i++){"
-                + "els[i].style.setProperty('min-width','0','important');"
-                + "els[i].style.setProperty('max-width','100%','important');"
-                + "}"
                 + "})();";
         webView.evaluateJavascript(js, null);
     }
@@ -403,7 +458,7 @@ public class FloatingGeminiService extends Service {
                 hasLoadedOnce = true;
                 webView.loadUrl(GEMINI_URL);
             } else {
-                windowView.post(this::applyWebViewScaleToWindow);
+                windowView.post(() -> applyWebViewScaleToWindow(false));
             }
         } else {
             windowView.setVisibility(View.GONE);
@@ -423,6 +478,7 @@ public class FloatingGeminiService extends Service {
 
     @Override
     public void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
         if (webView != null) {
             webView.destroy();
             webView = null;
