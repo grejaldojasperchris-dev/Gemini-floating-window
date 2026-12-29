@@ -1,12 +1,17 @@
 package com.example.floatinggemini;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.IBinder;
+import android.util.DisplayMetrics;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -26,12 +31,15 @@ import android.widget.TextView;
 public class FloatingGeminiService extends Service {
 
     private static final String GEMINI_URL = "https://gemini.google.com/";
+    private static final String CHANNEL_ID = "floating_gemini_channel";
+    private static final int NOTIF_ID = 1042;
 
     private WindowManager windowManager;
     private View bubbleView;
     private View windowView;
     private WindowManager.LayoutParams bubbleParams;
     private WindowManager.LayoutParams windowParams;
+    private FrameLayout webHost;
     private WebView webView;
     private ProgressBar progressBar;
     private boolean isWindowOpen = false;
@@ -42,14 +50,49 @@ public class FloatingGeminiService extends Service {
     public void onCreate() {
         super.onCreate();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        startAsForegroundSafe();
         createBubble();
         createFloatingWindow();
+    }
+
+    private void startAsForegroundSafe() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                NotificationChannel ch = new NotificationChannel(
+                        CHANNEL_ID,
+                        "Floating Gemini",
+                        NotificationManager.IMPORTANCE_LOW
+                );
+                nm.createNotificationChannel(ch);
+            }
+            Notification notif = new Notification.Builder(this, CHANNEL_ID)
+                    .setContentTitle("Gemini Floating Window")
+                    .setContentText("Bubble active")
+                    .setSmallIcon(R.drawable.ic_gemini_spark)
+                    .build();
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+        }
     }
 
     private int overlayType() {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                 : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    private DisplayMetrics screenMetrics() {
+        DisplayMetrics dm = new DisplayMetrics();
+        if (windowManager != null && windowManager.getDefaultDisplay() != null) {
+            windowManager.getDefaultDisplay().getRealMetrics(dm);
+        } else {
+            dm = getResources().getDisplayMetrics();
+        }
+        return dm;
     }
 
     private void createBubble() {
@@ -94,11 +137,12 @@ public class FloatingGeminiService extends Service {
                         moved = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
+                        DisplayMetrics dm = screenMetrics();
                         int dx = Math.round(e.getRawX() - touchX);
                         int dy = Math.round(e.getRawY() - touchY);
                         if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) moved = true;
-                        bubbleParams.x = Math.max(0, initX + dx);
-                        bubbleParams.y = Math.max(0, initY + dy);
+                        bubbleParams.x = clamp(initX + dx, 0, Math.max(0, dm.widthPixels - bubbleParams.width));
+                        bubbleParams.y = clamp(initY + dy, 0, Math.max(0, dm.heightPixels - bubbleParams.height));
                         windowManager.updateViewLayout(bubbleView, bubbleParams);
                         return true;
                     case MotionEvent.ACTION_UP:
@@ -175,8 +219,11 @@ public class FloatingGeminiService extends Service {
                         touchY = e.getRawY();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        windowParams.x = Math.max(0, initX + Math.round(e.getRawX() - touchX));
-                        windowParams.y = Math.max(0, initY + Math.round(e.getRawY() - touchY));
+                        DisplayMetrics dm = screenMetrics();
+                        int nx = initX + Math.round(e.getRawX() - touchX);
+                        int ny = initY + Math.round(e.getRawY() - touchY);
+                        windowParams.x = clamp(nx, 0, Math.max(0, dm.widthPixels - windowParams.width));
+                        windowParams.y = clamp(ny, 0, Math.max(0, dm.heightPixels - windowParams.height));
                         windowManager.updateViewLayout(windowView, windowParams);
                         return true;
                 }
@@ -187,15 +234,17 @@ public class FloatingGeminiService extends Service {
         content.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Top progress bar so opening feels instant
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
-        progressBar.setProgress(0);
         progressBar.setVisibility(View.GONE);
         content.addView(progressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
 
-        // WebView loading Gemini (lazy-loaded on first open)
+        // Host for scaling WebView visually so the composer & textbox actually shrink
+        webHost = new FrameLayout(this);
+        webHost.setClipChildren(true);
+        webHost.setClipToPadding(true);
+
         webView = new WebView(this);
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         WebSettings ws = webView.getSettings();
@@ -209,7 +258,6 @@ public class FloatingGeminiService extends Service {
         ws.setSupportZoom(true);
         ws.setBuiltInZoomControls(false);
         ws.setSupportMultipleWindows(true);
-        ws.setTextZoom(90);
         ws.setUserAgentString(ws.getUserAgentString().replace("; wv", ""));
 
         CookieManager.getInstance().setAcceptCookie(true);
@@ -232,11 +280,14 @@ public class FloatingGeminiService extends Service {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                applyResponsiveZoomToPage();
+                applyWebViewScaleToWindow();
             }
         });
 
-        content.addView(webView, new LinearLayout.LayoutParams(
+        webHost.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        content.addView(webHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         container.addView(content, new FrameLayout.LayoutParams(
@@ -251,6 +302,7 @@ public class FloatingGeminiService extends Service {
         resizeHandle.setBackgroundColor(Color.parseColor("#CC1E1E1E"));
         FrameLayout.LayoutParams handleLp = new FrameLayout.LayoutParams(
                 dp(32), dp(32), Gravity.BOTTOM | Gravity.END);
+
         resizeHandle.setOnTouchListener(new View.OnTouchListener() {
             private int initW, initH;
             private float touchX, touchY;
@@ -265,20 +317,24 @@ public class FloatingGeminiService extends Service {
                         touchY = e.getRawY();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int newW = Math.max(dp(180), initW + Math.round(e.getRawX() - touchX));
-                        int newH = Math.max(dp(200), initH + Math.round(e.getRawY() - touchY));
+                        DisplayMetrics dm = screenMetrics();
+                        int maxW = Math.max(dp(200), dm.widthPixels - windowParams.x);
+                        int maxH = Math.max(dp(220), dm.heightPixels - windowParams.y);
+                        int newW = clamp(initW + Math.round(e.getRawX() - touchX), dp(190), maxW);
+                        int newH = clamp(initH + Math.round(e.getRawY() - touchY), dp(220), maxH);
                         windowParams.width = newW;
                         windowParams.height = newH;
                         long now = System.currentTimeMillis();
                         if (now - lastResizeUpdateMs >= 32L) {
                             lastResizeUpdateMs = now;
                             windowManager.updateViewLayout(windowView, windowParams);
+                            applyWebViewScaleToWindow();
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
                         windowManager.updateViewLayout(windowView, windowParams);
-                        applyResponsiveZoomToPage();
+                        applyWebViewScaleToWindow();
                         return true;
                 }
                 return false;
@@ -286,28 +342,54 @@ public class FloatingGeminiService extends Service {
         });
         container.addView(resizeHandle, handleLp);
 
+        DisplayMetrics dm = screenMetrics();
+        int initW = Math.min(dp(320), Math.max(dp(220), (int) (dm.widthPixels * 0.85f)));
+        int initH = Math.min(dp(460), Math.max(dp(260), (int) (dm.heightPixels * 0.62f)));
+
         windowParams = new WindowManager.LayoutParams(
-                dp(300), dp(420), overlayType(),
+                initW, initH, overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         windowParams.gravity = Gravity.TOP | Gravity.START;
-        windowParams.x = dp(36);
-        windowParams.y = dp(110);
+        windowParams.x = dp(24);
+        windowParams.y = dp(100);
 
         windowView = container;
         windowView.setVisibility(View.GONE);
         windowManager.addView(windowView, windowParams);
     }
 
-    private void applyResponsiveZoomToPage() {
-        if (webView == null || windowParams == null) return;
-        float widthDp = windowParams.width / Math.max(1f, getResources().getDisplayMetrics().density);
-        float zoom = Math.max(0.60f, Math.min(1.0f, widthDp / 360f));
-        webView.setInitialScale(Math.round(zoom * 100f));
+    private void applyWebViewScaleToWindow() {
+        if (webView == null || webHost == null || windowParams == null) return;
+        int hostW = webHost.getWidth() > 0 ? webHost.getWidth() : windowParams.width;
+        int hostH = webHost.getHeight() > 0
+                ? webHost.getHeight()
+                : Math.max(dp(140), windowParams.height - dp(48));
+
+        // Design reference width ~360dp so small windows scale the whole composer down cleanly
+        float targetRefPx = dp(360);
+        float scale = Math.max(0.50f, Math.min(1.0f, hostW / targetRefPx));
+
+        webView.setPivotX(0f);
+        webView.setPivotY(0f);
+        webView.setScaleX(scale);
+        webView.setScaleY(scale);
+
+        ViewGroup.LayoutParams lp = webView.getLayoutParams();
+        int virtualW = Math.round(hostW / scale);
+        int virtualH = Math.round(hostH / scale);
+        if (lp == null || lp.width != virtualW || lp.height != virtualH) {
+            webView.setLayoutParams(new FrameLayout.LayoutParams(virtualW, virtualH));
+        }
+
         String js = "(function(){"
-                + "var b=document.body,h=document.documentElement;"
-                + "if(h){h.style.zoom='" + zoom + "';h.style.minWidth='0';h.style.width='100%';}"
-                + "if(b){b.style.minWidth='0';b.style.width='100%';b.style.overflowX='hidden';}"
+                + "var s=document.documentElement;"
+                + "if(s){s.style.setProperty('min-width','0','important');s.style.setProperty('overflow-x','hidden','important');}"
+                + "var els=document.querySelectorAll('form,textarea,[contenteditable=\"true\"]');"
+                + "for(var i=0;i<els.length;i++){"
+                + "els[i].style.setProperty('min-width','0','important');"
+                + "els[i].style.setProperty('max-width','100%','important');"
+                + "}"
                 + "})();";
         webView.evaluateJavascript(js, null);
     }
@@ -320,6 +402,8 @@ public class FloatingGeminiService extends Service {
             if (!hasLoadedOnce && webView != null) {
                 hasLoadedOnce = true;
                 webView.loadUrl(GEMINI_URL);
+            } else {
+                windowView.post(this::applyWebViewScaleToWindow);
             }
         } else {
             windowView.setVisibility(View.GONE);
@@ -327,6 +411,10 @@ public class FloatingGeminiService extends Service {
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
         windowManager.updateViewLayout(windowView, windowParams);
+    }
+
+    private int clamp(int val, int min, int max) {
+        return Math.max(min, Math.min(max, val));
     }
 
     private int dp(int value) {
