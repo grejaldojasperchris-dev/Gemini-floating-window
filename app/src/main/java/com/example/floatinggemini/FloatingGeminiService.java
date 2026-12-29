@@ -1,5 +1,6 @@
 package com.example.floatinggemini;
 
+import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -64,6 +65,7 @@ public class FloatingGeminiService extends Service {
         createFloatingWindow();
     }
 
+    @SuppressLint("NewApi")
     private void startAsForegroundSafe() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
@@ -264,7 +266,6 @@ public class FloatingGeminiService extends Service {
 
         webView = new WebView(this);
         webView.setLongClickable(true);
-        webView.setTextIsSelectable(true);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setJavaScriptCanOpenWindowsAutomatically(true);
