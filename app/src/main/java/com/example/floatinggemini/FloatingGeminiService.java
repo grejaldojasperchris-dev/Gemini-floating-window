@@ -308,6 +308,8 @@ public class FloatingGeminiService extends Service {
 
         webView = new WebView(this);
         webView.setLongClickable(true);
+        webView.setFocusable(true);
+        webView.setFocusableInTouchMode(true);
         webView.addJavascriptInterface(new SelectionBridge(), "GeminiBridge");
 
         WebSettings ws = webView.getSettings();
@@ -432,7 +434,7 @@ public class FloatingGeminiService extends Service {
         selectionHookInstalled = true;
         String js = "(function(){"
                 + "if(window.__fgSelHook)return;window.__fgSelHook=true;"
-                + "document.addEventListener('selectionchange',function(){"
+                + "function saveSel(){"
                 + "  try{"
                 + "    var s=window.getSelection?String(window.getSelection()):'';"
                 + "    if(s&&s.trim().length>0){"
@@ -440,7 +442,10 @@ public class FloatingGeminiService extends Service {
                 + "      if(window.GeminiBridge&&GeminiBridge.onSelection){GeminiBridge.onSelection(s);}"
                 + "    }"
                 + "  }catch(e){}"
-                + "},true);"
+                + "}"
+                + "document.addEventListener('selectionchange',saveSel,true);"
+                + "document.addEventListener('touchend',function(){setTimeout(saveSel,50);},true);"
+                + "document.addEventListener('mouseup',function(){setTimeout(saveSel,50);},true);"
                 + "})();";
         webView.evaluateJavascript(js, null);
     }
@@ -455,6 +460,11 @@ public class FloatingGeminiService extends Service {
                 + "if(ae&&(ae.tagName==='TEXTAREA'||ae.tagName==='INPUT')){"
                 + "  return ae.value.substring(ae.selectionStart||0,ae.selectionEnd||0)||ae.value||'';"
                 + "}"
+                + "var msgs=document.querySelectorAll('message-content,.model-response-text,.markdown,article');"
+                + "if(msgs&&msgs.length>0){"
+                + "  var last=msgs[msgs.length-1];"
+                + "  if(last&&last.innerText&&last.innerText.trim().length>0)return last.innerText.trim();"
+                + "}"
                 + "return '';"
                 + "})();";
         webView.evaluateJavascript(js, value -> {
@@ -463,14 +473,14 @@ public class FloatingGeminiService extends Service {
                 text = cachedSelection;
             }
             if (text == null || text.trim().isEmpty()) {
-                Toast.makeText(this, "Select text first, then tap Copy", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "No text found to copy", Toast.LENGTH_SHORT).show();
                 return;
             }
             cachedSelection = text;
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             if (cm != null) {
                 cm.setPrimaryClip(ClipData.newPlainText("Gemini", text));
-                Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Copied (" + text.length() + " chars)", Toast.LENGTH_SHORT).show();
             }
         });
     }
