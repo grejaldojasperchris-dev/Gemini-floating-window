@@ -18,6 +18,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -52,16 +53,21 @@ public class FloatingGeminiService extends Service {
     }
 
     private void createBubble() {
-        TextView bubble = new TextView(this);
-        bubble.setText("G");
-        bubble.setTextColor(Color.WHITE);
-        bubble.setTextSize(18f);
-        bubble.setGravity(Gravity.CENTER);
-
+        FrameLayout bubble = new FrameLayout(this);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(Color.parseColor("#1E88E5"));
+        bg.setColor(Color.parseColor("#121622"));
+        bg.setStroke(dp(2), Color.parseColor("#64B5F6"));
         bubble.setBackground(bg);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_gemini_spark);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int pad = dp(9);
+        icon.setPadding(pad, pad, pad, pad);
+        bubble.addView(icon, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
         int size = dp(56);
         bubbleParams = new WindowManager.LayoutParams(
@@ -129,6 +135,7 @@ public class FloatingGeminiService extends Service {
         title.setText("Gemini");
         title.setTextColor(Color.WHITE);
         title.setTextSize(14f);
+        title.setMaxLines(1);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         header.addView(title, titleLp);
@@ -180,7 +187,7 @@ public class FloatingGeminiService extends Service {
         content.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Fast top progress bar so opening feels instant
+        // Top progress bar so opening feels instant
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgress(0);
@@ -193,6 +200,7 @@ public class FloatingGeminiService extends Service {
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
+        ws.setJavaScriptCanOpenWindowsAutomatically(true);
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(true);
         ws.setCacheMode(WebSettings.LOAD_DEFAULT);
@@ -200,6 +208,7 @@ public class FloatingGeminiService extends Service {
         ws.setLoadWithOverviewMode(true);
         ws.setSupportZoom(true);
         ws.setBuiltInZoomControls(false);
+        ws.setSupportMultipleWindows(true);
         ws.setTextZoom(90);
         ws.setUserAgentString(ws.getUserAgentString().replace("; wv", ""));
 
