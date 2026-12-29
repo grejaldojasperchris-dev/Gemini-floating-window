@@ -13,11 +13,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 public class FloatingGeminiService extends Service {
@@ -30,7 +32,10 @@ public class FloatingGeminiService extends Service {
     private WindowManager.LayoutParams bubbleParams;
     private WindowManager.LayoutParams windowParams;
     private WebView webView;
+    private ProgressBar progressBar;
     private boolean isWindowOpen = false;
+    private boolean hasLoadedOnce = false;
+    private long lastResizeUpdateMs = 0L;
 
     @Override
     public void onCreate() {
@@ -134,7 +139,10 @@ public class FloatingGeminiService extends Service {
         reloadBtn.setTextSize(16f);
         reloadBtn.setPadding(dp(10), dp(2), dp(10), dp(2));
         reloadBtn.setOnClickListener(v -> {
-            if (webView != null) webView.reload();
+            if (webView != null) {
+                hasLoadedOnce = true;
+                webView.reload();
+            }
         });
         header.addView(reloadBtn);
 
@@ -172,19 +180,52 @@ public class FloatingGeminiService extends Service {
         content.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // WebView loading Gemini
+        // Fast top progress bar so opening feels instant
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBar.setVisibility(View.GONE);
+        content.addView(progressBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+
+        // WebView loading Gemini (lazy-loaded on first open)
         webView = new WebView(this);
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         WebSettings ws = webView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setDomStorageEnabled(true);
         ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
         ws.setUseWideViewPort(true);
         ws.setLoadWithOverviewMode(true);
+        ws.setSupportZoom(true);
+        ws.setBuiltInZoomControls(false);
+        ws.setTextZoom(90);
         ws.setUserAgentString(ws.getUserAgentString().replace("; wv", ""));
+
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-        webView.setWebViewClient(new WebViewClient());
-        webView.loadUrl(GEMINI_URL);
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                if (progressBar == null) return;
+                if (newProgress < 100) {
+                    progressBar.setVisibility(View.VISIBLE);
+                    progressBar.setProgress(newProgress);
+                } else {
+                    progressBar.setProgress(100);
+                    progressBar.setVisibility(View.GONE);
+                }
+            }
+        });
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                applyResponsiveZoomToPage();
+            }
+        });
 
         content.addView(webView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -198,8 +239,9 @@ public class FloatingGeminiService extends Service {
         resizeHandle.setTextColor(Color.parseColor("#90CAF9"));
         resizeHandle.setTextSize(16f);
         resizeHandle.setGravity(Gravity.CENTER);
+        resizeHandle.setBackgroundColor(Color.parseColor("#CC1E1E1E"));
         FrameLayout.LayoutParams handleLp = new FrameLayout.LayoutParams(
-                dp(28), dp(28), Gravity.BOTTOM | Gravity.END);
+                dp(32), dp(32), Gravity.BOTTOM | Gravity.END);
         resizeHandle.setOnTouchListener(new View.OnTouchListener() {
             private int initW, initH;
             private float touchX, touchY;
@@ -214,11 +256,20 @@ public class FloatingGeminiService extends Service {
                         touchY = e.getRawY();
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int newW = Math.max(dp(220), initW + Math.round(e.getRawX() - touchX));
-                        int newH = Math.max(dp(240), initH + Math.round(e.getRawY() - touchY));
+                        int newW = Math.max(dp(180), initW + Math.round(e.getRawX() - touchX));
+                        int newH = Math.max(dp(200), initH + Math.round(e.getRawY() - touchY));
                         windowParams.width = newW;
                         windowParams.height = newH;
+                        long now = System.currentTimeMillis();
+                        if (now - lastResizeUpdateMs >= 32L) {
+                            lastResizeUpdateMs = now;
+                            windowManager.updateViewLayout(windowView, windowParams);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
                         windowManager.updateViewLayout(windowView, windowParams);
+                        applyResponsiveZoomToPage();
                         return true;
                 }
                 return false;
@@ -231,12 +282,25 @@ public class FloatingGeminiService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         windowParams.gravity = Gravity.TOP | Gravity.START;
-        windowParams.x = dp(40);
-        windowParams.y = dp(120);
+        windowParams.x = dp(36);
+        windowParams.y = dp(110);
 
         windowView = container;
         windowView.setVisibility(View.GONE);
         windowManager.addView(windowView, windowParams);
+    }
+
+    private void applyResponsiveZoomToPage() {
+        if (webView == null || windowParams == null) return;
+        float widthDp = windowParams.width / Math.max(1f, getResources().getDisplayMetrics().density);
+        float zoom = Math.max(0.60f, Math.min(1.0f, widthDp / 360f));
+        webView.setInitialScale(Math.round(zoom * 100f));
+        String js = "(function(){"
+                + "var b=document.body,h=document.documentElement;"
+                + "if(h){h.style.zoom='" + zoom + "';h.style.minWidth='0';h.style.width='100%';}"
+                + "if(b){b.style.minWidth='0';b.style.width='100%';b.style.overflowX='hidden';}"
+                + "})();";
+        webView.evaluateJavascript(js, null);
     }
 
     private void toggleWindow() {
@@ -244,6 +308,10 @@ public class FloatingGeminiService extends Service {
         if (isWindowOpen) {
             windowView.setVisibility(View.VISIBLE);
             windowParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            if (!hasLoadedOnce && webView != null) {
+                hasLoadedOnce = true;
+                webView.loadUrl(GEMINI_URL);
+            }
         } else {
             windowView.setVisibility(View.GONE);
             windowParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
